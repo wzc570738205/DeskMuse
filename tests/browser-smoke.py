@@ -29,6 +29,15 @@ with sync_playwright() as p:
  expect(page.locator('#status')).to_have_text('敲键盘')
  page.wait_for_timeout(70)
  page.screenshot(path=str(root/'preview-input.png'))
+ box=page.locator('#character').bounding_box()
+ page.mouse.move(box['x']+box['width']*0.85,box['y']+box['height']*0.18)
+ page.wait_for_timeout(130)
+ right=page.locator('#character').screenshot()
+ page.mouse.move(box['x']+box['width']*0.15,box['y']+box['height']*0.18)
+ page.wait_for_timeout(130)
+ left=page.locator('#character').screenshot()
+ assert left!=right,"pointer gaze should visibly change the workbench frame"
+ page.screenshot(path=str(root/'preview-gaze.png'))
  page.locator('[data-sync-test=click]').click()
  expect(page.locator('#status')).to_have_text('点击鼠标')
  assert not errors,errors

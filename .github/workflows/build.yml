@@ -1,6 +1,11 @@
 name: Build desktop preview
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish successful preview packages to Releases
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -40,6 +45,12 @@ jobs:
           sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
           DESKMUSE_INPUT_TEST=1 xvfb-run -a npm start -- --smoke-test
       - run: npm run ${{ matrix.target }} --publish never
+      - name: Verify macOS native listener binary
+        if: runner.os == 'macOS'
+        run: |
+          lipo -info native/bin/deskmuse-input
+          codesign --verify native/bin/deskmuse-input
+          test -f dist/mac*/DeskMuse.app/Contents/Resources/bin/deskmuse-input
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       - uses: actions/upload-artifact@v4
@@ -50,3 +61,38 @@ jobs:
             dist/*.exe
             dist/*.AppImage
           if-no-files-found: error
+
+  release:
+    needs: package
+    if: ${{ inputs.publish_release && success() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+      - name: Collect verified artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          version=$(node -p 'require("./package.json").version')
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          shopt -s nullglob
+          mac_arm=(release-artifacts/DeskMuse-mac-arm64/*.zip)
+          mac_x64=(release-artifacts/DeskMuse-mac-x64/*.zip)
+          win=(release-artifacts/DeskMuse-windows-x64/*.exe)
+          linux=(release-artifacts/DeskMuse-linux-x64/*.AppImage)
+          [[ ${#mac_arm[@]} == 1 && ${#mac_x64[@]} == 1 && ${#win[@]} == 1 && ${#linux[@]} == 1 ]]
+          cp "${mac_arm[0]}" "release-files/DeskMuse-v$version-macos-arm64.zip"
+          cp "${mac_x64[0]}" "release-files/DeskMuse-v$version-macos-x64.zip"
+          cp "${win[0]}" "release-files/DeskMuse-v$version-windows-x64-setup.exe"
+          cp "${linux[0]}" "release-files/DeskMuse-v$version-linux-x64.AppImage"
+          (cd release-files && sha256sum DeskMuse-* > SHA256SUMS.txt)
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --prerelease --title "DeskMuse v$VERSION · 桌面灵伴体验版" --notes-file RELEASE_NOTES.md release-files/* --repo "$GITHUB_REPOSITORY"

@@ -1,15 +1,16 @@
 {
   "name": "deskmuse",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "DeskMuse 桌面灵伴 · 可自定义角色姿势与衣柜的桌面伙伴",
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
     "test": "node --test tests/*.test.cjs",
-    "build:mac": "electron-builder --mac zip",
+    "build:mac": "node scripts/build-mac-input.cjs && electron-builder --mac zip",
     "build:win": "electron-builder --win nsis",
-    "build:linux": "electron-builder --linux AppImage"
+    "build:linux": "electron-builder --linux AppImage",
+    "prestart": "node scripts/build-mac-input.cjs --optional"
   },
   "devDependencies": {
     "electron": "45.8.2",
@@ -28,7 +29,13 @@
     ],
     "mac": {
       "category": "public.app-category.entertainment",
-      "identity": null
+      "identity": null,
+      "extraResources": [
+        {
+          "from": "native/bin/deskmuse-input",
+          "to": "bin/deskmuse-input"
+        }
+      ]
     },
     "win": {
       "target": "nsis"

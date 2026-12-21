@@ -1,8 +1,8 @@
-const {app,BrowserWindow,ipcMain,Tray,Menu,nativeImage,screen,powerMonitor,globalShortcut,dialog,utilityProcess}=require('electron');
+const {app,BrowserWindow,ipcMain,Tray,Menu,nativeImage,screen,powerMonitor,globalShortcut,dialog,utilityProcess,shell}=require('electron');
 const fs=require('node:fs/promises'),fsSync=require('node:fs'),path=require('node:path'),os=require('node:os');
 const smoke=process.argv.includes('--smoke-test');let smokePulses=new Set();if(smoke)app.setPath('userData',fsSync.mkdtempSync(path.join(os.tmpdir(),'deskmuse-smoke-')));
 const {DEFAULT,sanitize,gazeIndex,dataImage}=require('./core.cjs');
-let config=DEFAULT,settings,pet,tray,closing=false,timer,saveQueue=Promise.resolve(),generationPending=false,inputWorker=null,inputStatus='off';
+let config=DEFAULT,settings,pet,tray,closing=false,timer,saveQueue=Promise.resolve(),generationPending=false,inputWorker=null,inputStatus='off',inputLabels=false,lastInputAt=0;
 const stateFile=()=>path.join(app.getPath('userData'),'settings.json');
 const base=path.join(__dirname,'app');
 const options={preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true};
@@ -27,16 +27,41 @@ function applyWindow(){
  pet.setIgnoreMouseEvents(config.clickThrough,{forward:true});
 }
 function inputNotify(state){inputStatus=state;for(const w of [settings,pet])if(w&&!w.isDestroyed())w.webContents.send('input-status',state)}
-function stopInput(){if(inputWorker){const w=inputWorker;inputWorker=null;try{w.postMessage('stop');setTimeout(()=>{try{w.kill()}catch{}},600).unref()}catch{}}}
-function updateInput(){
+function stopInput(){const w=inputWorker;if(!w)return;inputWorker=null;try{if(typeof w.postMessage==='function'){w.postMessage('stop');setTimeout(()=>{try{w.kill()}catch{}},600).unref()}else w.kill()}catch{}}
+function dispatchInput(w,msg){
+ if(inputWorker!==w)return;
+ if(msg?.type==='ready'){inputNotify('ready');return}
+ if(msg?.type==='error'){inputNotify(msg.state==='permission-required'?'permission-required':'unavailable');return}
+ if(msg?.type!=='pulse'||!['key','move','click'].includes(msg.kind)||!config.inputSync)return;
+ if(smoke)smokePulses.add(msg.kind);lastInputAt=Date.now();
+ const payload={kind:msg.kind};
+ // At most ONE physical key name; never retain labels or pass through raw events.
+ if(config.showKeyHints&&msg.kind==='key'&&typeof msg.label==='string'&&msg.label.length<=12&&/^[A-Za-z0-9 \-=\[\];',./`←→↑↓]+$/.test(msg.label))payload.label=msg.label;
+ for(const target of [settings,pet])if(target&&!target.isDestroyed())target.webContents.send('input-pulse',payload)
+}
+function updateInput(requestPermission=false){
  if(!config.inputSync){stopInput();inputNotify('off');return}
- if(inputWorker)return;inputNotify('starting');
+ // Recreate when user changes privacy mode, so label-free mode never reads keys.
+ if(inputWorker&&inputLabels===config.showKeyHints&&!requestPermission)return;
+ stopInput();inputLabels=config.showKeyHints;inputNotify('starting');
+ const args=config.showKeyHints?['--show-key-hints']:[];
  try{
-  const w=utilityProcess.fork(path.join(__dirname,'input-worker.cjs'),[],{serviceName:'DeskMuse input animation',stdio:'ignore'});
-  inputWorker=w;
-  w.on('message',msg=>{if(inputWorker!==w)return;if(msg?.type==='ready')inputNotify('ready');else if(msg?.type==='error')inputNotify('unavailable');else if(msg?.type==='pulse'&&['key','move','click'].includes(msg.kind)){if(smoke)smokePulses.add(msg.kind);for(const target of [settings,pet])if(target&&!target.isDestroyed())target.webContents.send('input-pulse',msg.kind)}});
-  w.on('exit',()=>{if(inputWorker===w){inputWorker=null;inputNotify(config.inputSync?'unavailable':'off')}});
-  setTimeout(()=>{if(inputWorker===w&&inputStatus==='starting'){stopInput();inputNotify('unavailable')}},7000).unref();
+  const macNative=process.platform==='darwin'&&(app.isPackaged?path.join(process.resourcesPath,'bin','deskmuse-input'):path.join(__dirname,'native','bin','deskmuse-input'));
+  let w;
+  if(macNative&&fsSync.existsSync(macNative)){
+   // Listen-only native macOS helper, handles explicit Input Monitoring permission.
+   const {spawn}=require('node:child_process'),readline=require('node:readline');
+   w=spawn(macNative,[...args,...(requestPermission?['--request-permission']:[])],{stdio:['ignore','pipe','ignore'],shell:false});
+   inputWorker=w;const lines=readline.createInterface({input:w.stdout,crlfDelay:Infinity});
+   lines.on('line',line=>{if(line.length>512)return;try{dispatchInput(w,JSON.parse(line))}catch{}});
+   w.on('error',()=>{if(inputWorker===w){inputWorker=null;inputNotify('unavailable')}});
+  }else{
+   w=utilityProcess.fork(path.join(__dirname,'input-worker.cjs'),args,{serviceName:'DeskMuse input animation',stdio:'ignore'});
+   inputWorker=w;w.on('message',msg=>dispatchInput(w,msg))
+  }
+  w.on('exit',()=>{if(inputWorker===w){inputWorker=null;if(inputStatus!=='permission-required')inputNotify(config.inputSync?'unavailable':'off')}});
+  // Permission request may be showing a system dialog, so allow user time.
+  setTimeout(()=>{if(inputWorker===w&&inputStatus==='starting'){stopInput();inputNotify('permission-required')}},requestPermission&&process.platform==='darwin'?45000:9000).unref();
  }catch{inputWorker=null;inputNotify('unavailable')}
 }
 function broadcast(){for(const w of [settings,pet])if(w&&!w.isDestroyed())w.webContents.send('config',config)}
@@ -46,8 +71,8 @@ function setupTray(){try{let icon=nativeImage.createFromPath(path.join(base,'ass
 function setupIPC(){
  ipcMain.handle('input-status',ev=>{authorize(ev);return inputStatus});
  ipcMain.handle('get-config',ev=>{authorize(ev);return config});
- ipcMain.handle('set-config',async(ev,patch)=>{authorize(ev);if(!patch||typeof patch!=='object')throw Error('Invalid settings');const next=sanitize({...config,...patch});if(JSON.stringify(next).length>32_000_000)throw Error('素材库空间不足，请移除不用的素材。');config=next;applyWindow();broadcast();updateInput();await save();return config});
- ipcMain.handle('desktop-action',(ev,action)=>{authorize(ev);if(action==='show')petWindow();else if(action==='hide')pet?.hide();else if(action==='settings')showSettings();else if(action==='menu')popup();else if(action==='quit')app.quit()});
+ ipcMain.handle('set-config',async(ev,patch)=>{authorize(ev);if(!patch||typeof patch!=='object')throw Error('Invalid settings');const prior=config;const next=sanitize({...config,...patch});if(JSON.stringify(next).length>32_000_000)throw Error('素材库空间不足，请移除不用的素材。');config=next;applyWindow();broadcast();updateInput(!prior.inputSync&&next.inputSync);await save();return config});
+ ipcMain.handle('desktop-action',(ev,action)=>{authorize(ev);if(action==='show')petWindow();else if(action==='hide')pet?.hide();else if(action==='settings')showSettings();else if(action==='retry-input'){if(config.inputSync)updateInput(true)}else if(action==='input-permissions'&&process.platform==='darwin'){shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent')}else if(action==='menu')popup();else if(action==='quit')app.quit()});
  ipcMain.handle('generate',async(ev,{key,poseImage,referenceImage,clothingImage,description,model}={})=>{
   authorize(ev);if(generationPending)throw Error('已有生成任务，请稍等');if(typeof key!=='string'||!key.trim()||key.length>300)throw Error('请填写有效 OpenAI API Key');
   if(typeof description!=='string'||description.length>1200)throw Error('描述过长');if(!['gpt-image-2.6-flare','gpt-image-2.6-sunburst'].includes(model))throw Error('请选择受支持的模型');
@@ -84,6 +109,10 @@ async function smokeTest(){
    const {execFileSync}=require('node:child_process');await settings.webContents.executeJavaScript("window.desktop.save({inputSync:true})");
    for(let i=0;i<28&&inputStatus==='starting';i++)await new Promise(r=>setTimeout(r,250));
    assert.equal(inputStatus,'ready','opt-in native hook failed to initialize');
+   await settings.webContents.executeJavaScript("window.desktop.save({showKeyHints:true})");
+   for(let i=0;i<40&&inputStatus==='starting';i++)await new Promise(r=>setTimeout(r,250));
+   assert.equal(inputStatus,'ready','label mode hook not ready');
+   settings.hide();pet.blur();
    execFileSync('xdotool',['mousemove','130','130','key','a','click','1']);
    for(let i=0;i<24&&smokePulses.size<3;i++)await new Promise(r=>setTimeout(r,250));
    assert.deepEqual([...smokePulses].sort(),['click','key','move'],'expected three anonymous activity pulses from synthetic input in isolated CI display');
@@ -94,6 +123,6 @@ async function smokeTest(){
  }catch(e){console.error('Native smoke test failed:',e);app.exit(1)}
 }
 if(!app.requestSingleInstanceLock())app.quit();else{
- app.on('second-instance',showSettings);app.whenReady().then(async()=>{try{config=sanitize(JSON.parse(await fs.readFile(stateFile(),'utf8')))}catch{config=sanitize(DEFAULT)};setupIPC();petWindow();showSettings();setupTray();updateInput();globalShortcut.register('CommandOrControl+Shift+Alt+P',()=>{config.clickThrough=false;petWindow();applyWindow();broadcast();showSettings();save()});timer=setInterval(()=>{if(!pet||pet.isDestroyed()||!pet.isVisible())return;const p=screen.getCursorScreenPoint(),b=pet.getBounds(),dx=p.x-(b.x+b.width/2),dy=p.y-(b.y+b.height*.46);pet.webContents.send('activity',{active:powerMonitor.getSystemIdleTime()<2,direction:gazeIndex(dx,dy),near:Math.hypot(dx,dy)<800})},180);if(smoke)smokeTest()});
+ app.on('second-instance',showSettings);app.whenReady().then(async()=>{try{config=sanitize(JSON.parse(await fs.readFile(stateFile(),'utf8')))}catch{config=sanitize(DEFAULT)};setupIPC();petWindow();showSettings();setupTray();updateInput();globalShortcut.register('CommandOrControl+Shift+Alt+P',()=>{config.clickThrough=false;petWindow();applyWindow();broadcast();showSettings();save()});timer=setInterval(()=>{if(!pet||pet.isDestroyed()||!pet.isVisible())return;const p=screen.getCursorScreenPoint(),b=pet.getBounds(),dx=p.x-(b.x+b.width/2),dy=p.y-(b.y+b.height*.18);const a={active:powerMonitor.getSystemIdleTime()<2,direction:gazeIndex(dx,dy),near:Math.hypot(dx,dy)>25,dx,dy,receivedInput:Date.now()-lastInputAt<1200};pet.webContents.send('activity',a);if(settings&&!settings.isDestroyed())settings.webContents.send('activity',a)},80);if(smoke)smokeTest()});
  app.on('activate',showSettings);app.on('before-quit',()=>{closing=true;stopInput();clearInterval(timer);globalShortcut.unregisterAll()});app.on('window-all-closed',()=>{if(!tray)app.quit()});
 }

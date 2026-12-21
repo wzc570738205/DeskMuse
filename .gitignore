@@ -12,3 +12,6 @@ dist/
 settings.json
 .git-credentials
 hosts.yml
+
+/native/bin/
+preview-*.png
