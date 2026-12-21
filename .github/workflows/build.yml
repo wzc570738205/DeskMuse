@@ -30,6 +30,9 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      - name: Linux desktop smoke test
+        if: runner.os == 'Linux'
+        run: xvfb-run -a npm start -- --smoke-test
       - run: npm run ${{ matrix.target }}
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'

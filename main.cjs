@@ -1,5 +1,6 @@
 const {app,BrowserWindow,ipcMain,Tray,Menu,nativeImage,screen,powerMonitor,globalShortcut,dialog}=require('electron');
-const fs=require('node:fs/promises'),path=require('node:path');
+const fs=require('node:fs/promises'),fsSync=require('node:fs'),path=require('node:path'),os=require('node:os');
+const smoke=process.argv.includes('--smoke-test');if(smoke)app.setPath('userData',fsSync.mkdtempSync(path.join(os.tmpdir(),'deskmuse-smoke-')));
 const {DEFAULT,sanitize,gazeIndex,dataImage}=require('./core.cjs');
 let config=DEFAULT,settings,pet,tray,closing=false,timer,saveQueue=Promise.resolve(),generationPending=false;
 const stateFile=()=>path.join(app.getPath('userData'),'settings.json');
@@ -44,7 +45,31 @@ function setupIPC(){
   generationPending=true;try{const response=await fetch('https://api.openai.com/v1/images/edits',{method:'POST',headers:{Authorization:'Bearer '+key.trim()},body:form,signal:AbortSignal.timeout(240000),redirect:'error'});const result=await response.json();if(!response.ok)throw Error('OpenAI API '+response.status+': '+String(result.error?.message||'生成失败').slice(0,280));const b=result.data?.[0]?.b64_json;if(!b)throw Error('API 未返回图片');return 'data:image/png;base64,'+b}finally{generationPending=false}
  });
 }
+async function smokeTest(){
+ const assert=require('node:assert/strict');
+ const deadline=Date.now()+20000;
+ try{
+  while(Date.now()<deadline){
+   if(settings&&!settings.isDestroyed()&&pet&&!pet.isDestroyed()&&!settings.webContents.isLoading()&&!pet.webContents.isLoading()){
+    const ready=await settings.webContents.executeJavaScript("Boolean(window.desktop && document.querySelector('#poseCards .card.chosen'))").catch(()=>false);
+    if(ready)break;
+   }
+   await new Promise(r=>setTimeout(r,250));
+  }
+  assert(settings&&!settings.isDestroyed()&&pet&&!pet.isDestroyed(),'windows did not initialize');
+  assert.equal(await settings.webContents.executeJavaScript("document.querySelectorAll('#poseCards .card').length"),10);
+  await settings.webContents.executeJavaScript("window.desktop.save({pose:'w-sit',outfit:'lavender',size:330})");
+  assert.equal(pet.getBounds().width,330);
+  assert.equal((await pet.webContents.executeJavaScript("window.desktop.load()")).pose,'w-sit');
+  assert.equal((await pet.webContents.executeJavaScript("window.desktop.load()")).outfit,'lavender');
+  await settings.webContents.executeJavaScript("window.desktop.save({clickThrough:true})");
+  assert.equal((await settings.webContents.executeJavaScript("window.desktop.load()")).clickThrough,true);
+  await settings.webContents.executeJavaScript("window.desktop.save({clickThrough:false})");
+  console.log('PASS: native windows, preload IPC, selected pose/outfit propagation, native sizing and click-through setting');
+  app.exit(0);
+ }catch(e){console.error('Native smoke test failed:',e);app.exit(1)}
+}
 if(!app.requestSingleInstanceLock())app.quit();else{
- app.on('second-instance',showSettings);app.whenReady().then(async()=>{try{config=sanitize(JSON.parse(await fs.readFile(stateFile(),'utf8')))}catch{config=sanitize(DEFAULT)};setupIPC();petWindow();showSettings();setupTray();globalShortcut.register('CommandOrControl+Shift+Alt+P',()=>{config.clickThrough=false;petWindow();applyWindow();broadcast();showSettings();save()});timer=setInterval(()=>{if(!pet||pet.isDestroyed()||!pet.isVisible())return;const p=screen.getCursorScreenPoint(),b=pet.getBounds(),dx=p.x-(b.x+b.width/2),dy=p.y-(b.y+b.height*.46);pet.webContents.send('activity',{active:powerMonitor.getSystemIdleTime()<2,direction:gazeIndex(dx,dy),near:Math.hypot(dx,dy)<800})},180)});
+ app.on('second-instance',showSettings);app.whenReady().then(async()=>{try{config=sanitize(JSON.parse(await fs.readFile(stateFile(),'utf8')))}catch{config=sanitize(DEFAULT)};setupIPC();petWindow();showSettings();setupTray();globalShortcut.register('CommandOrControl+Shift+Alt+P',()=>{config.clickThrough=false;petWindow();applyWindow();broadcast();showSettings();save()});timer=setInterval(()=>{if(!pet||pet.isDestroyed()||!pet.isVisible())return;const p=screen.getCursorScreenPoint(),b=pet.getBounds(),dx=p.x-(b.x+b.width/2),dy=p.y-(b.y+b.height*.46);pet.webContents.send('activity',{active:powerMonitor.getSystemIdleTime()<2,direction:gazeIndex(dx,dy),near:Math.hypot(dx,dy)<800})},180);if(smoke)smokeTest()});
  app.on('activate',showSettings);app.on('before-quit',()=>{closing=true;clearInterval(timer);globalShortcut.unregisterAll()});app.on('window-all-closed',()=>{if(!tray)app.quit()});
 }
