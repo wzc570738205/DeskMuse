@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+.env*
+*.local
+*.pem
+*.key
+*.p12
+*.pfx
+*.tmp
+settings.json
+.git-credentials
+hosts.yml

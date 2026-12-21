@@ -1,0 +1,50 @@
+const {app,BrowserWindow,ipcMain,Tray,Menu,nativeImage,screen,powerMonitor,globalShortcut,dialog}=require('electron');
+const fs=require('node:fs/promises'),path=require('node:path');
+const {DEFAULT,sanitize,gazeIndex,dataImage}=require('./core.cjs');
+let config=DEFAULT,settings,pet,tray,closing=false,timer,saveQueue=Promise.resolve(),generationPending=false;
+const stateFile=()=>path.join(app.getPath('userData'),'settings.json');
+const base=path.join(__dirname,'app');
+const options={preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true};
+const allowed=new Set();
+function authorize(ev){if(!allowed.has(ev.sender))throw Error('Untrusted renderer')}
+function guard(w){const c=w.webContents;allowed.add(c);c.on('destroyed',()=>allowed.delete(c));c.setWindowOpenHandler(()=>({action:'deny'}));c.on('will-navigate',e=>e.preventDefault());}
+function showSettings(){
+ if(settings&&!settings.isDestroyed()){settings.show();settings.focus();return;}
+ settings=new BrowserWindow({width:1060,height:760,minWidth:850,minHeight:620,show:false,backgroundColor:'#15131e',title:'DeskMuse · 桌面灵伴',webPreferences:options});
+ guard(settings);settings.loadFile(path.join(base,'index.html'));settings.once('ready-to-show',()=>settings.show());settings.on('closed',()=>{settings=null;if(!tray&&(!pet||!pet.isVisible())&&!closing)app.quit()});
+}
+function petWindow(){
+ if(pet&&!pet.isDestroyed()){pet.showInactive();return;}
+ const {workArea}=screen.getPrimaryDisplay();let size=config.size;
+ pet=new BrowserWindow({width:size,height:Math.round(size*1.12),x:workArea.x+workArea.width-size-25,y:workArea.y+workArea.height-Math.round(size*1.12)-30,show:false,frame:false,transparent:true,backgroundColor:'#00000000',alwaysOnTop:config.alwaysOnTop,hasShadow:false,skipTaskbar:true,resizable:false,focusable:true,webPreferences:options});
+ guard(pet);pet.loadFile(path.join(base,'pet.html'));pet.once('ready-to-show',()=>{applyWindow();pet.showInactive()});pet.on('closed',()=>pet=null);
+}
+function applyWindow(){
+ if(!pet||pet.isDestroyed())return; const b=pet.getBounds();let size=config.size;
+ const {workArea}=screen.getDisplayMatching(b);pet.setBounds({x:Math.min(workArea.x+workArea.width-size,Math.max(workArea.x,b.x)),y:Math.min(workArea.y+workArea.height-Math.round(size*1.12),Math.max(workArea.y,b.y+b.height-Math.round(size*1.12))),width:size,height:Math.round(size*1.12)});
+ pet.setAlwaysOnTop(config.alwaysOnTop,'floating');pet.setOpacity(config.opacity/100);
+ pet.setIgnoreMouseEvents(config.clickThrough,{forward:true});
+}
+function broadcast(){for(const w of [settings,pet])if(w&&!w.isDestroyed())w.webContents.send('config',config)}
+function save(){let payload=JSON.stringify(config);saveQueue=saveQueue.catch(()=>{}).then(async()=>{const f=stateFile(),tmp=f+'.tmp';await fs.writeFile(tmp,payload,{mode:0o600});await fs.rename(tmp,f)});return saveQueue}
+function popup(){Menu.buildFromTemplate([{label:'打开控制台',click:showSettings},{label:'显示 / 恢复桌宠',click:()=>{config.clickThrough=false;petWindow();applyWindow();broadcast();save()}},{label:'隐藏桌宠',click:()=>pet?.hide()},{label:'退出',click:()=>app.quit()}]).popup()}
+function setupTray(){try{let icon=nativeImage.createFromPath(path.join(base,'assets','avatar.png')).resize({height:22});tray=new Tray(icon);tray.setToolTip('DeskMuse · 桌面灵伴');tray.setContextMenu(Menu.buildFromTemplate([{label:'控制台',click:showSettings},{label:'显示 / 恢复桌宠',click:()=>{config.clickThrough=false;petWindow();applyWindow();broadcast();save()}},{label:'隐藏桌宠',click:()=>pet?.hide()},{label:'退出',click:()=>app.quit()}]));tray.on('click',showSettings)}catch(e){console.warn('Tray unavailable',e.message)}}
+function setupIPC(){
+ ipcMain.handle('get-config',ev=>{authorize(ev);return config});
+ ipcMain.handle('set-config',async(ev,patch)=>{authorize(ev);if(!patch||typeof patch!=='object')throw Error('Invalid settings');const next=sanitize({...config,...patch});if(JSON.stringify(next).length>32_000_000)throw Error('素材库空间不足，请移除不用的素材。');config=next;applyWindow();broadcast();await save();return config});
+ ipcMain.handle('desktop-action',(ev,action)=>{authorize(ev);if(action==='show')petWindow();else if(action==='hide')pet?.hide();else if(action==='settings')showSettings();else if(action==='menu')popup();else if(action==='quit')app.quit()});
+ ipcMain.handle('generate',async(ev,{key,poseImage,referenceImage,clothingImage,description,model}={})=>{
+  authorize(ev);if(generationPending)throw Error('已有生成任务，请稍等');if(typeof key!=='string'||!key.trim()||key.length>300)throw Error('请填写有效 OpenAI API Key');
+  if(typeof description!=='string'||description.length>1200)throw Error('描述过长');if(!['gpt-image-2.6-flare','gpt-image-2.6-sunburst'].includes(model))throw Error('请选择受支持的模型');
+  const pose=dataImage(poseImage);let character=referenceImage?dataImage(referenceImage):{bytes:await fs.readFile(path.join(base,'assets','character.png')),type:'image/png'};
+  const form=new FormData();form.set('model',model);form.set('background','transparent');form.set('output_format','png');form.set('quality','medium');form.set('size','1024x1536');form.set('store','false');
+  form.set('prompt','Create one full-body transparent desktop companion sprite based on first reference, the same adult charming 3D stylized woman, wavy brown hair, same face, body proportions, art and lighting. Second reference is a schematic of the desired joints; reproduce pose faithfully but do not render the schematic. Preserve modest opaque clothing and full physical coverage; if an optional third clothing reference is supplied use its clothes only; retain identity. Do not add text, logo, background or cropping. Draw one centered entire body, with ample margin. User design: '+description);
+  form.append('image[]',new Blob([character.bytes],{type:character.type}),'character.'+(character.type.split('/')[1]));form.append('image[]',new Blob([pose.bytes],{type:pose.type}),'pose.png');
+  if(clothingImage){const c=dataImage(clothingImage);form.append('image[]',new Blob([c.bytes],{type:c.type}),'clothing.'+c.type.split('/')[1])}
+  generationPending=true;try{const response=await fetch('https://api.openai.com/v1/images/edits',{method:'POST',headers:{Authorization:'Bearer '+key.trim()},body:form,signal:AbortSignal.timeout(240000),redirect:'error'});const result=await response.json();if(!response.ok)throw Error('OpenAI API '+response.status+': '+String(result.error?.message||'生成失败').slice(0,280));const b=result.data?.[0]?.b64_json;if(!b)throw Error('API 未返回图片');return 'data:image/png;base64,'+b}finally{generationPending=false}
+ });
+}
+if(!app.requestSingleInstanceLock())app.quit();else{
+ app.on('second-instance',showSettings);app.whenReady().then(async()=>{try{config=sanitize(JSON.parse(await fs.readFile(stateFile(),'utf8')))}catch{config=sanitize(DEFAULT)};setupIPC();petWindow();showSettings();setupTray();globalShortcut.register('CommandOrControl+Shift+Alt+P',()=>{config.clickThrough=false;petWindow();applyWindow();broadcast();showSettings();save()});timer=setInterval(()=>{if(!pet||pet.isDestroyed()||!pet.isVisible())return;const p=screen.getCursorScreenPoint(),b=pet.getBounds(),dx=p.x-(b.x+b.width/2),dy=p.y-(b.y+b.height*.46);pet.webContents.send('activity',{active:powerMonitor.getSystemIdleTime()<2,direction:gazeIndex(dx,dy),near:Math.hypot(dx,dy)<800})},180)});
+ app.on('activate',showSettings);app.on('before-quit',()=>{closing=true;clearInterval(timer);globalShortcut.unregisterAll()});app.on('window-all-closed',()=>{if(!tray)app.quit()});
+}
