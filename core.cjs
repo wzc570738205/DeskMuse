@@ -1,9 +1,9 @@
-const DEFAULT={pose:'stand',outfit:'cream',size:270,opacity:100,alwaysOnTop:true,followMouse:true,activity:true,clickThrough:false,custom:[]};
+const DEFAULT={pose:'stand',outfit:'cream',size:270,opacity:100,alwaysOnTop:true,followMouse:true,activity:true,inputSync:false,clickThrough:false,custom:[]};
 const safeData=/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
 const cleanText=(s,n=100)=>String(s??'').trim().slice(0,n);
 function sanitize(x={}){
  const o={...DEFAULT}, num=(k,min,max)=>Number.isFinite(+x[k])?Math.max(min,Math.min(max,Math.round(+x[k]))):o[k];
- for(const k of ['alwaysOnTop','followMouse','activity','clickThrough'])if(typeof x[k]==='boolean')o[k]=x[k];
+ for(const k of ['alwaysOnTop','followMouse','activity','inputSync','clickThrough'])if(typeof x[k]==='boolean')o[k]=x[k];
  o.size=num('size',140,520);o.opacity=num('opacity',30,100);
  o.custom=Array.isArray(x.custom)?x.custom.slice(0,24).filter(v=>v&&typeof v.id==='string'&&typeof v.image==='string'&&v.image.length<7_000_000&&safeData.test(v.image)).map(v=>({id:cleanText(v.id),name:cleanText(v.name,36),kind:v.kind==='outfit'?'outfit':'pose',image:v.image,pose:cleanText(v.pose,36),outfit:cleanText(v.outfit,36)})):[];
  o.pose=cleanText(x.pose,100)||o.pose;o.outfit=cleanText(x.outfit,100)||o.outfit;

@@ -23,7 +23,8 @@
       "preload.cjs",
       "core.cjs",
       "app/**/*",
-      "package.json"
+      "package.json",
+      "input-worker.cjs"
     ],
     "mac": {
       "category": "public.app-category.entertainment",
@@ -34,8 +35,15 @@
     },
     "linux": {
       "category": "Utility"
-    }
+    },
+    "asarUnpack": [
+      "node_modules/uiohook-napi/**/*"
+    ],
+    "npmRebuild": false
   },
   "author": "DeskMuse contributors",
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "uiohook-napi": "1.5.5"
+  }
 }

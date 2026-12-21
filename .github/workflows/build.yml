@@ -33,9 +33,12 @@ jobs:
       - name: Linux desktop smoke test
         if: runner.os == 'Linux'
         run: |
+          sudo apt-get update
+          sudo apt-get install -y xdotool
+          node node_modules/electron/install.js
           sudo chown root:root node_modules/electron/dist/chrome-sandbox
           sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
-          xvfb-run -a npm start -- --smoke-test
+          DESKMUSE_INPUT_TEST=1 xvfb-run -a npm start -- --smoke-test
       - run: npm run ${{ matrix.target }} --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'

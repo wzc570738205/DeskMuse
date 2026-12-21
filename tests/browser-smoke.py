@@ -22,6 +22,15 @@ with sync_playwright() as p:
  expect(page.locator("#poseName")).to_have_text("我的测试姿势")
  page.reload();expect(page.locator("#poseName")).to_have_text("我的测试姿势")
  page.locator('[data-tab=settings]').click();page.locator('#size').fill('400');page.locator('#size').dispatch_event('change');page.wait_for_timeout(300);page.reload();page.locator('[data-tab=settings]').click();assert page.locator('#size').input_value()=='400'
+ page.locator('[data-tab=interaction]').click()
+ expect(page.locator('#inputStatus')).to_contain_text('网页演示')
+ assert page.locator('#inputSync').is_disabled()
+ page.locator('[data-sync-test=key]').click()
+ expect(page.locator('#status')).to_have_text('敲键盘')
+ page.wait_for_timeout(70)
+ page.screenshot(path=str(root/'preview-input.png'))
+ page.locator('[data-sync-test=click]').click()
+ expect(page.locator('#status')).to_have_text('点击鼠标')
  assert not errors,errors
- print('PASS: page load, all preset cards, pose switching, wardrobe matching, joint drag, import custom image, persistence, size settings; no page errors.')
+ print('PASS: page load, all preset cards, pose switching, wardrobe matching, joint drag, import custom image, persistence, size settings, keyboard/mouse animation demos; no page errors.')
  browser.close()
