@@ -1,6 +1,6 @@
 {
   "name": "deskmuse",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "DeskMuse 桌面灵伴 · 可自定义角色姿势与衣柜的桌面伙伴",
   "main": "main.cjs",

@@ -2,7 +2,7 @@ const {app,BrowserWindow,ipcMain,Tray,Menu,nativeImage,screen,powerMonitor,globa
 const fs=require('node:fs/promises'),fsSync=require('node:fs'),path=require('node:path'),os=require('node:os');
 const smoke=process.argv.includes('--smoke-test');let smokePulses=new Set();if(smoke)app.setPath('userData',fsSync.mkdtempSync(path.join(os.tmpdir(),'deskmuse-smoke-')));
 const {DEFAULT,sanitize,gazeIndex,dataImage}=require('./core.cjs');
-let config=DEFAULT,settings,pet,tray,closing=false,timer,saveQueue=Promise.resolve(),generationPending=false,inputWorker=null,inputStatus='off',inputLabels=false,lastInputAt=0;
+let config=DEFAULT,settings,pet,tray,closing=false,timer,saveQueue=Promise.resolve(),generationPending=false,inputWorker=null,inputStatus='off',inputLabels=false,lastInputAt=0,lastActivitySignature='';
 const stateFile=()=>path.join(app.getPath('userData'),'settings.json');
 const base=path.join(__dirname,'app');
 const options={preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true};
@@ -10,15 +10,15 @@ const allowed=new Set();
 function authorize(ev){if(!allowed.has(ev.sender))throw Error('Untrusted renderer')}
 function guard(w){const c=w.webContents;allowed.add(c);c.on('destroyed',()=>allowed.delete(c));c.setWindowOpenHandler(()=>({action:'deny'}));c.on('will-navigate',e=>e.preventDefault());}
 function showSettings(){
- if(settings&&!settings.isDestroyed()){settings.show();settings.focus();return;}
+ if(settings&&!settings.isDestroyed()){lastActivitySignature='';settings.show();settings.focus();return;}
  settings=new BrowserWindow({width:1060,height:760,minWidth:850,minHeight:620,show:false,backgroundColor:'#15131e',title:'DeskMuse · 桌面灵伴',webPreferences:options});
- guard(settings);settings.loadFile(path.join(base,'index.html'));settings.once('ready-to-show',()=>settings.show());settings.on('closed',()=>{settings=null;if(!tray&&(!pet||!pet.isVisible())&&!closing)app.quit()});
+ guard(settings);settings.loadFile(path.join(base,'index.html'));settings.once('ready-to-show',()=>{lastActivitySignature='';settings.show()});settings.on('closed',()=>{settings=null;if(!tray&&(!pet||!pet.isVisible())&&!closing)app.quit()});
 }
 function petWindow(){
- if(pet&&!pet.isDestroyed()){pet.showInactive();return;}
+ if(pet&&!pet.isDestroyed()){lastActivitySignature='';pet.showInactive();return;}
  const {workArea}=screen.getPrimaryDisplay();let size=config.size;
- pet=new BrowserWindow({width:size,height:Math.round(size*1.12),x:workArea.x+workArea.width-size-25,y:workArea.y+workArea.height-Math.round(size*1.12)-30,show:false,frame:false,transparent:true,backgroundColor:'#00000000',alwaysOnTop:config.alwaysOnTop,hasShadow:false,skipTaskbar:true,resizable:false,focusable:true,webPreferences:options});
- guard(pet);pet.loadFile(path.join(base,'pet.html'));pet.once('ready-to-show',()=>{applyWindow();pet.showInactive()});pet.on('closed',()=>pet=null);
+ pet=new BrowserWindow({width:size,height:Math.round(size*1.12),x:workArea.x+workArea.width-size-25,y:workArea.y+workArea.height-Math.round(size*1.12)-30,show:false,frame:false,transparent:true,backgroundColor:'#00000000',alwaysOnTop:config.alwaysOnTop,hasShadow:false,skipTaskbar:true,resizable:false,focusable:true,webPreferences:{...options,backgroundThrottling:false}});
+ guard(pet);pet.loadFile(path.join(base,'pet.html'));pet.once('ready-to-show',()=>{lastActivitySignature='';applyWindow();pet.showInactive()});pet.on('closed',()=>pet=null);
 }
 function applyWindow(){
  if(!pet||pet.isDestroyed())return; const b=pet.getBounds();let size=config.size;
@@ -112,6 +112,26 @@ async function smokeTest(){
    await settings.webContents.executeJavaScript("window.desktop.save({showKeyHints:true})");
    for(let i=0;i<40&&inputStatus==='starting';i++)await new Promise(r=>setTimeout(r,250));
    assert.equal(inputStatus,'ready','label mode hook not ready');
+   // Run the actual canvas code with decoded bundled sprites. Check stable
+   // idle frames skip repaint and moving the head produces intermediate pixels.
+   const animationCheck=await pet.webContents.executeJavaScript(`(async()=>{
+    const images=new Map(),get=src=>{if(!images.has(src)){const i=new Image();i.src=src;images.set(src,i)}return images.get(src)};
+    Motion.preloadWork(get);await Promise.all([...images.values()].map(i=>i.decode()));
+    const c=document.createElement('canvas');c.width=384;c.height=416;const g=c.getContext('2d');
+    let draws=0;const nativeDraw=g.drawImage.bind(g);g.drawImage=(...p)=>{draws++;return nativeDraw(...p)};
+    const input=new InputAnimation();input.configure(true);
+    const a={near:true,direction:4},b={near:true,direction:12};
+    Motion.drawWork(g,input,get,a,1000);const initial=c.toDataURL(),first=draws;
+    for(let t=1016;t<1200;t+=16)Motion.drawWork(g,input,get,a,t);
+    const idleDraws=draws-first;
+    Motion.drawWork(g,input,get,b,1200);Motion.drawWork(g,input,get,b,1216);const middle=c.toDataURL();
+    for(let t=1232;t<1450;t+=16)Motion.drawWork(g,input,get,b,t);
+    const final=c.toDataURL();input.pulse('key',1460);input.pulse('move',1465);
+    Motion.drawWork(g,input,get,b,1480);const keyboard=c.toDataURL();
+    return {idleDraws,intermediate:initial!==middle&&middle!==final,changed:initial!==final,keyboard:keyboard!==final};
+   })()`);
+   assert.deepEqual(animationCheck,{idleDraws:0,intermediate:true,changed:true,keyboard:true});
+   console.log('PASS: actual sprite canvas skips stable redraws, interpolates gaze, and keeps typing responsive');
    settings.hide();pet.blur();
    execFileSync('xdotool',['mousemove','130','130','key','a','click','1']);
    for(let i=0;i<24&&smokePulses.size<3;i++)await new Promise(r=>setTimeout(r,250));
@@ -123,6 +143,6 @@ async function smokeTest(){
  }catch(e){console.error('Native smoke test failed:',e);app.exit(1)}
 }
 if(!app.requestSingleInstanceLock())app.quit();else{
- app.on('second-instance',showSettings);app.whenReady().then(async()=>{try{config=sanitize(JSON.parse(await fs.readFile(stateFile(),'utf8')))}catch{config=sanitize(DEFAULT)};setupIPC();petWindow();showSettings();setupTray();updateInput();globalShortcut.register('CommandOrControl+Shift+Alt+P',()=>{config.clickThrough=false;petWindow();applyWindow();broadcast();showSettings();save()});timer=setInterval(()=>{if(!pet||pet.isDestroyed()||!pet.isVisible())return;const p=screen.getCursorScreenPoint(),b=pet.getBounds(),dx=p.x-(b.x+b.width/2),dy=p.y-(b.y+b.height*.18);const a={active:powerMonitor.getSystemIdleTime()<2,direction:gazeIndex(dx,dy),near:Math.hypot(dx,dy)>25,dx,dy,receivedInput:Date.now()-lastInputAt<1200};pet.webContents.send('activity',a);if(settings&&!settings.isDestroyed())settings.webContents.send('activity',a)},80);if(smoke)smokeTest()});
+ app.on('second-instance',showSettings);app.whenReady().then(async()=>{try{config=sanitize(JSON.parse(await fs.readFile(stateFile(),'utf8')))}catch{config=sanitize(DEFAULT)};setupIPC();petWindow();showSettings();setupTray();updateInput();globalShortcut.register('CommandOrControl+Shift+Alt+P',()=>{config.clickThrough=false;petWindow();applyWindow();broadcast();showSettings();save()});timer=setInterval(()=>{if(!pet||pet.isDestroyed()||!pet.isVisible())return;const p=screen.getCursorScreenPoint(),b=pet.getBounds(),dx=p.x-(b.x+b.width/2),dy=p.y-(b.y+b.height*.18);const a={active:powerMonitor.getSystemIdleTime()<2,direction:gazeIndex(dx,dy),near:Math.hypot(dx,dy)>25,dx,dy,receivedInput:Date.now()-lastInputAt<1200};const sig=[a.active,a.direction,a.near,a.receivedInput].join(':');if(sig===lastActivitySignature)return;lastActivitySignature=sig;pet.webContents.send('activity',a);if(settings&&!settings.isDestroyed()&&settings.isVisible())settings.webContents.send('activity',a)},33);if(smoke)smokeTest()});
  app.on('activate',showSettings);app.on('before-quit',()=>{closing=true;stopInput();clearInterval(timer);globalShortcut.unregisterAll()});app.on('window-all-closed',()=>{if(!tray)app.quit()});
 }
